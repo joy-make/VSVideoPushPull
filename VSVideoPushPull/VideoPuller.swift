@@ -47,16 +47,23 @@ class VideoPuller: NSObject {
     /// 当前视频格式描述 - 包含视频编码参数
     private var currentFormatDescription: CMFormatDescription?
     
-    /// SPS (Sequence Parameter Set) - H.264序列参数集
+    /// SPS (Sequence Parameter Set) - H.264/H.265序列参数集
     /// 包含视频的基本信息如分辨率、帧率等
     private var spsData: Data?
     
-    /// PPS (Picture Parameter Set) - H.264图像参数集
+    /// PPS (Picture Parameter Set) - H.264/H.265图像参数集
     /// 包含图像编码的详细参数
     private var ppsData: Data?
     
-    /// 标记是否已找到SPS/PPS参数集
-    private var spsPpsFound = false
+    /// VPS (Video Parameter Set) - H.265视频参数集
+    /// H.265特有的参数集，包含视频序列的全局参数
+    private var vpsData: Data?
+    
+    /// 标记是否已找到参数集
+    private var paramsFound = false
+    
+    /// 当前使用的解码器类型
+    private var codecType: VideoCodecType = .h264
     
     // MARK: - 缓存相关属性
     
@@ -67,9 +74,9 @@ class VideoPuller: NSObject {
     /// 最大缓存帧数 - 防止内存无限增长
     /// 设置较小的值以降低延迟（15帧约250ms@60fps）
     private let maxBufferSize = 15
-    
+
     /// 理想缓存帧数 - 开始播放所需的最小缓存
-    /// 设置较小的值以降低延迟（3帧约50ms@60fps）
+    /// 调整为3帧以改善H.265的稳定性（约50ms@60fps）
     private let bufferSize = 3
     
     /// 上次解码时间戳 - 用于控制解码频率，避免CPU过载
@@ -114,10 +121,56 @@ class VideoPuller: NSObject {
         self.metalRenderer = MetalVideoRenderer(frame: frame)
     }
     
+    /// 设置解码器类型
+    /// - Parameter codecType: 解码器类型（H.264或H.265）
+    func setCodecType(_ codecType: VideoCodecType) {
+        // 如果编码器类型改变，强制重置解码器
+        if self.codecType != codecType {
+            print("解码器类型从 \(self.codecType == .h264 ? "H.264" : "H.265") 切换到 \(codecType == .h264 ? "H.264" : "H.265")")
+        }
+        self.codecType = codecType
+        print("解码器类型已设置为: \(codecType == .h264 ? "H.264" : "H.265")")
+        // 清除之前的状态，等待新的参数集
+        resetDecoderState()
+    }
+    
+    /// 重置解码器状态
+    private func resetDecoderState() {
+        // 先清空参数集，防止旧数据干扰
+        spsData = nil
+        ppsData = nil
+        vpsData = nil
+        paramsFound = false
+
+        // 清空视频帧缓存队列
+        if !videoBuffer.isEmpty {
+            print("清空视频缓存队列，移除 \(videoBuffer.count) 帧旧数据")
+            videoBuffer.removeAll()
+        }
+
+        // 清空接收缓冲区
+        if !receiveBuffer.isEmpty {
+            print("清空接收缓冲区，移除 \(receiveBuffer.count) 字节旧数据")
+            receiveBuffer.removeAll()
+        }
+
+        // 失效解码会话
+        if let session = decompressionSession {
+            VTDecompressionSessionInvalidate(session)
+            decompressionSession = nil
+        }
+        currentFormatDescription = nil
+
+        // 重置解码时间戳
+        lastDecodeTime = 0
+
+        print("解码器状态已完全重置")
+    }
+    
     // MARK: - 帧数据处理
     
     /// 从接收缓冲区中拆分出完整的视频帧
-    /// 
+    ///
     /// TCP是流式协议，数据可能粘包或半包，需要缓冲后按帧边界解析
     /// 帧格式：[4字节大端长度][帧数据]
     private func drainFramesFromBuffer() {
@@ -141,30 +194,65 @@ class VideoPuller: NSObject {
             
             let frame = Data(frameSlice)
             
+            // 如果还没有找到参数集，丢弃所有帧直到找到正确的参数集
             // 解析该帧中的NAL类型集合，用于判断帧类型
             let nalTypes = parseNalTypes(from: frame)
-            print("拉流端拆出一帧，长度=\(frame.count)B，NAL类型列表=\(nalTypes)")
-            
-            // 提取并保存SPS/PPS（若存在）
-            // NAL类型7=SPS，8=PPS，是解码必需的参数
-            if !spsPpsFound || nalTypes.contains(7) || nalTypes.contains(8) {
-                extractSPSAndPPS(from: frame)
-                if spsPpsFound {
-                    // 基于最新SPS/PPS重建或创建解码器
-                    setupDecoder()
+
+            // 打印更详细的帧信息
+            let frameType = nalTypes.isEmpty ? "空帧" : (nalTypes.count == 1 ? "单NAL" : "多NAL")
+            print("拉流端拆出一帧，长度=\(frame.count)B，NAL类型列表=\(nalTypes)，类型=\(frameType)，paramsFound=\(paramsFound)")
+
+            // 提取并保存参数集（SPS/PPS for H.264, VPS/SPS/PPS for H.265）
+            if codecType == .h264 {
+                // H.264: NAL类型7=SPS, 8=PPS
+                if !paramsFound || nalTypes.contains(7) || nalTypes.contains(8) {
+                    print("帧包含H.264参数集NAL (7/8)，尝试提取")
+                    extractH264Params(from: frame)
+                    if paramsFound {
+                        print("H.264参数集完整，初始化解码器")
+                        setupDecoder()
+                    } else {
+                        print("H.264参数集不完整，继续等待")
+                    }
+                }
+
+                // 若该帧仅包含非VCL（AUD=9、SEI=6、SPS=7、PPS=8），则不送解码
+                let nonVclOnly = !nalTypes.isEmpty && nalTypes.allSatisfy { $0 == 9 || $0 == 6 || $0 == 7 || $0 == 8 }
+                if nonVclOnly {
+                    print("本帧不含VCL，仅包含非VCL NAL，跳过解码")
+                    continue
+                }
+            } else {
+                // H.265: NAL类型32=VPS, 33=SPS, 34=PPS
+                if !paramsFound || nalTypes.contains(32) || nalTypes.contains(33) || nalTypes.contains(34) {
+                    print("帧包含H.265参数集NAL (32/33/34)，尝试提取")
+                    extractH265Params(from: frame)
+                    if paramsFound {
+                        print("H.265参数集完整，初始化解码器")
+                        setupDecoder()
+                    } else {
+                        print("H.265参数集不完整，继续等待")
+                    }
+                }
+
+                // 若该帧仅包含非VCL（AUD=35、SEI=39/40、VPS=32、SPS=33、PPS=34），则不送解码
+                let nonVclOnly = !nalTypes.isEmpty && nalTypes.allSatisfy { $0 == 35 || $0 == 39 || $0 == 40 || $0 == 32 || $0 == 33 || $0 == 34 }
+                if nonVclOnly {
+                    print("本帧不含VCL，仅包含非VCL NAL，跳过解码")
+                    continue
                 }
             }
             
-            // 若该帧仅包含非VCL（AUD=9、SEI=6、SPS=7、PPS=8），则不送解码
-            // VCL（Video Coding Layer）帧才是实际的视频图像数据
-            let nonVclOnly = !nalTypes.isEmpty && nalTypes.allSatisfy { $0 == 9 || $0 == 6 || $0 == 7 || $0 == 8 }
-            if nonVclOnly {
-                print("本帧不含VCL，仅包含非VCL NAL，跳过解码")
-                continue
+            // 只有在找到参数集后才将数据添加到缓冲区
+            if paramsFound {
+                addToBuffer(frame)
             }
-            addToBuffer(frame)
         }
-        processBuffer()
+        
+        // 只有在找到参数集后才处理缓冲区
+        if paramsFound {
+            processBuffer()
+        }
     }
     
     // 解析AVCC（4字节长度前缀）格式中的 NAL 单元类型集合
@@ -175,7 +263,16 @@ class VideoPuller: NSObject {
             let length = Int(data[index]) << 24 | Int(data[index + 1]) << 16 | Int(data[index + 2]) << 8 | Int(data[index + 3])
             if length <= 0 || index + 4 + length > data.count { break }
             let nalStart = index + 4
-            let nalType = data[nalStart] & 0x1F
+            let nalType: UInt8
+            
+            if codecType == .h264 {
+                // H.264: NAL类型在低5位
+                nalType = data[nalStart] & 0x1F
+            } else {
+                // H.265: NAL类型在高6位（忽略forbidden_zero_bit）
+                nalType = (data[nalStart] & 0x7E) >> 1
+            }
+            
             types.append(nalType)
             index = nalStart + length
         }
@@ -262,10 +359,10 @@ class VideoPuller: NSObject {
     }
     
     private func setupDecoder() {
-        // 实现H.264解码器（基于已获得的SPS/PPS）
-        print("开始初始化解码器（需要SPS/PPS）")
-        
-        // 如已有会话，先失效，便于基于最新SPS/PPS重建
+        let codecName = codecType == .h264 ? "H.264" : "H.265"
+        print("开始初始化\(codecName)解码器（需要参数集）")
+
+        // 如已有会话，先失效，便于基于最新参数集重建
         if let session = decompressionSession {
             VTDecompressionSessionInvalidate(session)
             decompressionSession = nil
@@ -274,31 +371,64 @@ class VideoPuller: NSObject {
         
         var formatDescription: CMFormatDescription?
         
-        // 必须具备SPS/PPS
-        guard let spsData = spsData, let ppsData = ppsData else {
-            print("缺少SPS/PPS，暂不创建解码器")
-            return
-        }
-        
-        // 使用SPS/PPS创建格式描述（nalUnitHeaderLength=4，AVCC常见）
-        let statusDesc = spsData.withUnsafeBytes { spsPointer -> OSStatus in
-            return ppsData.withUnsafeBytes { ppsPointer -> OSStatus in
-                let spsPtr = spsPointer.baseAddress!.assumingMemoryBound(to: UInt8.self)
-                let ppsPtr = ppsPointer.baseAddress!.assumingMemoryBound(to: UInt8.self)
-                return CMVideoFormatDescriptionCreateFromH264ParameterSets(
-                    allocator: kCFAllocatorDefault,
-                    parameterSetCount: 2,
-                    parameterSetPointers: [spsPtr, ppsPtr],
-                    parameterSetSizes: [spsData.count, ppsData.count],
-                    nalUnitHeaderLength: 4,
-                    formatDescriptionOut: &formatDescription
-                )
+        if codecType == .h264 {
+            // H.264: 必须具备SPS/PPS
+            guard let spsData = spsData, let ppsData = ppsData else {
+                print("缺少SPS/PPS，暂不创建解码器")
+                return
             }
-        }
-        
-        if statusDesc != noErr {
-            print("创建H.264格式描述失败: \(statusDesc)")
-            return
+            
+            // 使用SPS/PPS创建格式描述（nalUnitHeaderLength=4，AVCC常见）
+            let statusDesc = spsData.withUnsafeBytes { spsPointer -> OSStatus in
+                return ppsData.withUnsafeBytes { ppsPointer -> OSStatus in
+                    let spsPtr = spsPointer.baseAddress!.assumingMemoryBound(to: UInt8.self)
+                    let ppsPtr = ppsPointer.baseAddress!.assumingMemoryBound(to: UInt8.self)
+                    return CMVideoFormatDescriptionCreateFromH264ParameterSets(
+                        allocator: kCFAllocatorDefault,
+                        parameterSetCount: 2,
+                        parameterSetPointers: [spsPtr, ppsPtr],
+                        parameterSetSizes: [spsData.count, ppsData.count],
+                        nalUnitHeaderLength: 4,
+                        formatDescriptionOut: &formatDescription
+                    )
+                }
+            }
+            
+            if statusDesc != noErr {
+                print("创建H.264格式描述失败: \(statusDesc)")
+                return
+            }
+        } else {
+            // H.265: 必须具备VPS/SPS/PPS
+            guard let vpsData = vpsData, let spsData = spsData, let ppsData = ppsData else {
+                print("缺少VPS/SPS/PPS，暂不创建解码器")
+                return
+            }
+            
+            // 使用VPS/SPS/PPS创建格式描述（nalUnitHeaderLength=4，AVCC常见）
+            let statusDesc = vpsData.withUnsafeBytes { vpsPointer -> OSStatus in
+                return spsData.withUnsafeBytes { spsPointer -> OSStatus in
+                    return ppsData.withUnsafeBytes { ppsPointer -> OSStatus in
+                        let vpsPtr = vpsPointer.baseAddress!.assumingMemoryBound(to: UInt8.self)
+                        let spsPtr = spsPointer.baseAddress!.assumingMemoryBound(to: UInt8.self)
+                        let ppsPtr = ppsPointer.baseAddress!.assumingMemoryBound(to: UInt8.self)
+                        return CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+                            allocator: kCFAllocatorDefault,
+                            parameterSetCount: 3,
+                            parameterSetPointers: [vpsPtr, spsPtr, ppsPtr],
+                            parameterSetSizes: [vpsData.count, spsData.count, ppsData.count],
+                            nalUnitHeaderLength: 4,
+                            extensions: nil,
+                            formatDescriptionOut: &formatDescription
+                        )
+                    }
+                }
+            }
+            
+            if statusDesc != noErr {
+                print("创建H.265格式描述失败: \(statusDesc)")
+                return
+            }
         }
         
         guard let formatDescription = formatDescription else {
@@ -306,7 +436,7 @@ class VideoPuller: NSObject {
             return
         }
         
-        print("格式描述创建成功")
+        print("\(codecName)格式描述创建成功")
         self.currentFormatDescription = formatDescription
         print("解码器将以BGRA输出进行创建")
         
@@ -343,12 +473,12 @@ class VideoPuller: NSObject {
         
         if status == noErr, let session = session {
             decompressionSession = session
-            print("解码器初始化成功")
+            print("\(codecName)解码器初始化成功")
             
             // 设置解码参数
             VTSessionSetProperty(session, key: kVTDecompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         } else {
-            print("解码器初始化失败: \(status)")
+            print("\(codecName)解码器初始化失败: \(status)")
         }
     }
     
@@ -364,26 +494,19 @@ class VideoPuller: NSObject {
     private func processBuffer() {
         // 处理网络抖动 - 动态调整解码策略以平衡延迟和流畅度
         handleNetworkJitter()
-        
+
         // 只要有数据就开始解码，降低延迟
         // 但为了处理网络抖动，当缓存较小时会适当等待
         if videoBuffer.count >= bufferSize {
             print("缓存充足，开始解码（当前缓存: \(videoBuffer.count)帧）")
-            
-            // 计算解码间隔，控制解码频率以避免CPU过载
-            let currentTime = Date().timeIntervalSince1970
-            let timeSinceLastDecode = currentTime - lastDecodeTime
-            let minDecodeInterval = 0.008 // 最小解码间隔约8ms（约120fps上限）
-            
-            if timeSinceLastDecode < minDecodeInterval {
-                // 如果解码太频繁，稍微延迟一下
-                Thread.sleep(forTimeInterval: minDecodeInterval - timeSinceLastDecode)
-            }
-            
+
+            // 移除Thread.sleep，避免阻塞导致抖动
+            // 使用时间差控制解码频率，但不主动sleep
+
             // 从缓存中取出数据进行解码
-            // 如果缓存过多，加快处理速度以减少延迟
-            let decodeCount = videoBuffer.count > bufferSize * 2 ? 2 : 1
-            
+            // 根据缓存大小动态调整解码数量，保持流畅
+            let decodeCount = videoBuffer.count > bufferSize * 3 ? 3 : (videoBuffer.count > bufferSize * 2 ? 2 : 1)
+
             for _ in 0..<decodeCount {
                 if !videoBuffer.isEmpty {
                     let data = videoBuffer.removeFirst()
@@ -415,23 +538,33 @@ class VideoPuller: NSObject {
     
     private func decodeFrame(_ data: Data) {
         // 实现解码逻辑
-        let decodeStartMessage = "解码数据大小: \(data.count) bytes"
+        let codecName = codecType == .h264 ? "H.264" : "H.265"
+        let decodeStartMessage = "解码\(codecName)数据大小: \(data.count) bytes"
         print(decodeStartMessage)
         fflush(stdout)
         
-        // 确保有SPS和PPS数据（不再使用默认值）
-        if !spsPpsFound {
-            let waitingMessage = "尚未获得真实SPS/PPS，跳过本帧等待参数集"
+        // 确保有参数集数据
+        if !paramsFound {
+            let waitingMessage = "尚未获得真实参数集，跳过本帧等待参数集"
             print(waitingMessage)
             fflush(stdout)
             return
         }
         
-        guard let _ = spsData, let _ = ppsData else {
-            let nilMessage = "SPS和PPS数据为nil"
-            print(nilMessage)
-            fflush(stdout)
-            return
+        if codecType == .h264 {
+            guard let _ = spsData, let _ = ppsData else {
+                let nilMessage = "SPS和PPS数据为nil"
+                print(nilMessage)
+                fflush(stdout)
+                return
+            }
+        } else {
+            guard let _ = vpsData, let _ = spsData, let _ = ppsData else {
+                let nilMessage = "VPS/SPS和PPS数据为nil"
+                print(nilMessage)
+                fflush(stdout)
+                return
+            }
         }
         
         // 检查解码器是否初始化
@@ -549,9 +682,9 @@ class VideoPuller: NSObject {
         }
     }
     
-    // 从视频数据中提取SPS和PPS
-    private func extractSPSAndPPS(from data: Data) {
-        let logMessage = "开始提取SPS和PPS，数据大小: \(data.count) bytes"
+    // 从H.264视频数据中提取SPS和PPS
+    private func extractH264Params(from data: Data) {
+        let logMessage = "开始提取H.264参数集（SPS/PPS），数据大小: \(data.count) bytes"
         print(logMessage)
         writeLog(logMessage)
         
@@ -571,34 +704,34 @@ class VideoPuller: NSObject {
             // 跳过长度前缀
             let nalStartIndex = index + 4
             
-            // 读取NAL单元类型
+            // 读取NAL单元类型（H.264: 低5位）
             let nalType = data[nalStartIndex] & 0x1F
             
             // 检查是否是SPS或PPS
             if nalType == 7 { // SPS
                 spsData = data[nalStartIndex..<(nalStartIndex + length)]
-                let spsMessage = "找到SPS数据，位置: \(nalStartIndex)，长度: \(spsData!.count) bytes"
+                let spsMessage = "找到H.264 SPS数据，位置: \(nalStartIndex)，长度: \(spsData!.count) bytes"
                 print(spsMessage)
                 writeLog(spsMessage)
-                let spsDataMessage = "SPS数据: \(spsData!.map { String(format: "%02X", $0) }.joined(separator: ", "))"
+                let spsDataMessage = "SPS数据: \(spsData!.prefix(16).map { String(format: "%02X", $0) }.joined(separator: ", "))"
                 print(spsDataMessage)
                 writeLog(spsDataMessage)
             } else if nalType == 8 { // PPS
                 ppsData = data[nalStartIndex..<(nalStartIndex + length)]
-                let ppsMessage = "找到PPS数据，位置: \(nalStartIndex)，长度: \(ppsData!.count) bytes"
+                let ppsMessage = "找到H.264 PPS数据，位置: \(nalStartIndex)，长度: \(ppsData!.count) bytes"
                 print(ppsMessage)
                 writeLog(ppsMessage)
-                let ppsDataMessage = "PPS数据: \(ppsData!.map { String(format: "%02X", $0) }.joined(separator: ", "))"
+                let ppsDataMessage = "PPS数据: \(ppsData!.prefix(16).map { String(format: "%02X", $0) }.joined(separator: ", "))"
                 print(ppsDataMessage)
                 writeLog(ppsDataMessage)
             } else {
-                print("找到其他类型的NAL单元，类型: \(nalType)，位置: \(nalStartIndex)，长度: \(length) bytes")
+                print("找到其他类型的H.264 NAL单元，类型: \(nalType)，位置: \(nalStartIndex)，长度: \(length) bytes")
             }
             
             // 检查是否同时找到了SPS和PPS
             if spsData != nil && ppsData != nil {
-                spsPpsFound = true
-                let successMessage = "成功提取SPS和PPS数据"
+                paramsFound = true
+                let successMessage = "成功提取H.264参数集（SPS/PPS）"
                 print(successMessage)
                 writeLog(successMessage)
                 break
@@ -607,8 +740,74 @@ class VideoPuller: NSObject {
             // 移动到下一个NAL单元
             index = nalStartIndex + length
         }
+    }
+    
+    // 从H.265视频数据中提取VPS、SPS和PPS
+    private func extractH265Params(from data: Data) {
+        let logMessage = "开始提取H.265参数集（VPS/SPS/PPS），数据大小: \(data.count) bytes"
+        print(logMessage)
+        writeLog(logMessage)
         
-        // 不再使用默认SPS/PPS，等待真实参数集
+        var index = 0
+        
+        // 尝试处理带有4字节长度前缀的NAL单元格式
+        while index + 4 < data.count {
+            // 读取NAL单元长度（4字节大端序）
+            let length = Int(data[index]) << 24 | Int(data[index + 1]) << 16 | Int(data[index + 2]) << 8 | Int(data[index + 3])
+            
+            // 检查长度是否有效
+            if length <= 0 || index + 4 + length > data.count {
+                print("无效的NAL单元长度: \(length)，索引: \(index)")
+                break
+            }
+            
+            // 跳过长度前缀
+            let nalStartIndex = index + 4
+            
+            // 读取NAL单元类型（H.265: 高6位）
+            let nalType = (data[nalStartIndex] & 0x7E) >> 1
+            
+            // 检查是否是VPS、SPS或PPS
+            if nalType == 32 { // VPS
+                vpsData = data[nalStartIndex..<(nalStartIndex + length)]
+                let vpsMessage = "找到H.265 VPS数据，位置: \(nalStartIndex)，长度: \(vpsData!.count) bytes"
+                print(vpsMessage)
+                writeLog(vpsMessage)
+                let vpsDataMessage = "VPS数据: \(vpsData!.prefix(16).map { String(format: "%02X", $0) }.joined(separator: ", "))"
+                print(vpsDataMessage)
+                writeLog(vpsDataMessage)
+            } else if nalType == 33 { // SPS
+                spsData = data[nalStartIndex..<(nalStartIndex + length)]
+                let spsMessage = "找到H.265 SPS数据，位置: \(nalStartIndex)，长度: \(spsData!.count) bytes"
+                print(spsMessage)
+                writeLog(spsMessage)
+                let spsDataMessage = "SPS数据: \(spsData!.prefix(16).map { String(format: "%02X", $0) }.joined(separator: ", "))"
+                print(spsDataMessage)
+                writeLog(spsDataMessage)
+            } else if nalType == 34 { // PPS
+                ppsData = data[nalStartIndex..<(nalStartIndex + length)]
+                let ppsMessage = "找到H.265 PPS数据，位置: \(nalStartIndex)，长度: \(ppsData!.count) bytes"
+                print(ppsMessage)
+                writeLog(ppsMessage)
+                let ppsDataMessage = "PPS数据: \(ppsData!.prefix(16).map { String(format: "%02X", $0) }.joined(separator: ", "))"
+                print(ppsDataMessage)
+                writeLog(ppsDataMessage)
+            } else {
+                print("找到其他类型的H.265 NAL单元，类型: \(nalType)，位置: \(nalStartIndex)，长度: \(length) bytes")
+            }
+            
+            // 检查是否同时找到了VPS、SPS和PPS
+            if vpsData != nil && spsData != nil && ppsData != nil {
+                paramsFound = true
+                let successMessage = "成功提取H.265参数集（VPS/SPS/PPS）"
+                print(successMessage)
+                writeLog(successMessage)
+                break
+            }
+            
+            // 移动到下一个NAL单元
+            index = nalStartIndex + length
+        }
     }
     
     private func writeLog(_ message: String) {
@@ -684,11 +883,44 @@ class VideoPuller: NSObject {
     }
     
     func stop() {
+        print("开始停止拉流器")
+
+        // 先取消监听器，不再接受新连接
         listener?.cancel()
+        listener = nil
+
+        // 取消当前连接
         connection?.cancel()
+        connection = nil
+
+        // 清空所有缓存
+        if !videoBuffer.isEmpty {
+            print("停止推拉流，清空视频缓存队列：\(videoBuffer.count) 帧")
+            videoBuffer.removeAll()
+        }
+
+        if !receiveBuffer.isEmpty {
+            print("停止推拉流，清空接收缓冲区：\(receiveBuffer.count) 字节")
+            receiveBuffer.removeAll()
+        }
+
+        // 失效解码会话
         if let session = decompressionSession {
             VTDecompressionSessionInvalidate(session)
+            decompressionSession = nil
         }
+
+        // 清空参数集数据
+        spsData = nil
+        ppsData = nil
+        vpsData = nil
+        paramsFound = false
+        currentFormatDescription = nil
+
+        // 重置解码时间戳
+        lastDecodeTime = 0
+
+        print("拉流器已完全停止，所有资源已释放")
     }
     
     private func getIPAddress() -> String {

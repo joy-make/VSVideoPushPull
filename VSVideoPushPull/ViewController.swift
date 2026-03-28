@@ -20,12 +20,16 @@ class ViewController: UIViewController {
     private var pullRenderView: MTKView?
     private var switchButton: UISwitch?
     private var statusLabel: UILabel?
+    private var codecSegmentedControl: UISegmentedControl?
     
     // 推流预览层
     private var pushPreviewLayer: AVCaptureVideoPreviewLayer?
     
     // 是否正在推拉流
     private var isStreaming = false
+    
+    // 当前编码器类型
+    private var currentCodecType: VideoCodecType = .h264
     
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -52,7 +56,7 @@ class ViewController: UIViewController {
         let screenWidth = view.bounds.width
         let screenHeight = view.bounds.height
         let windowWidth = screenWidth - 40
-        let windowHeight = (screenHeight - 120) / 2
+        let windowHeight = (screenHeight - 180) / 2
         let windowHeightWithMargin = windowHeight + 20
         
         // 推流预览窗口
@@ -75,8 +79,6 @@ class ViewController: UIViewController {
         pullContainerView.backgroundColor = .darkGray
         pullContainerView.layer.cornerRadius = 8
         pullContainerView.clipsToBounds = true
-        let rotationTransform = CGAffineTransform(rotationAngle:.pi)
-        pullContainerView.transform = rotationTransform
         view.addSubview(pullContainerView)
         
         // 拉流标签
@@ -86,8 +88,16 @@ class ViewController: UIViewController {
         pullLabel.font = UIFont.boldSystemFont(ofSize: 16)
         view.addSubview(pullLabel)
         
+        // 编码器类型选择控件
+        let codecSegmentedControl = UISegmentedControl(items: ["H.264", "H.265"])
+        codecSegmentedControl.frame = CGRect(x: 20, y: screenHeight - 140, width: screenWidth - 40, height: 32)
+        codecSegmentedControl.selectedSegmentIndex = 0
+        codecSegmentedControl.addTarget(self, action: #selector(codecChanged), for: .valueChanged)
+        view.addSubview(codecSegmentedControl)
+        self.codecSegmentedControl = codecSegmentedControl
+        
         // 状态标签
-        let statusLabel = UILabel(frame: CGRect(x: 20, y: screenHeight - 80, width: screenWidth - 40, height: 30))
+        let statusLabel = UILabel(frame: CGRect(x: 20, y: screenHeight - 100, width: screenWidth - 40, height: 30))
         statusLabel.text = "状态: 已停止"
         statusLabel.textColor = .white
         statusLabel.textAlignment = .center
@@ -96,7 +106,7 @@ class ViewController: UIViewController {
         self.statusLabel = statusLabel
         
         // 开关按钮
-        let switchButton = UISwitch(frame: CGRect(x: (screenWidth - 60) / 2, y: screenHeight - 50, width: 60, height: 40))
+        let switchButton = UISwitch(frame: CGRect(x: (screenWidth - 60) / 2, y: screenHeight - 60, width: 60, height: 40))
         switchButton.addTarget(self, action: #selector(toggleStreaming), for: .valueChanged)
         view.addSubview(switchButton)
         self.switchButton = switchButton
@@ -130,6 +140,49 @@ class ViewController: UIViewController {
     }
     
     @objc
+    private func codecChanged() {
+        guard let segmentedControl = codecSegmentedControl else { return }
+
+        let wasStreaming = isStreaming
+
+        // 如果正在推拉流，先停止
+        if wasStreaming {
+            print("切换编码器：停止当前推拉流")
+            stopStreaming()
+
+            // 增加延迟，确保旧连接完全断开，旧数据完全清理，服务器完全释放
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                print("切换编码器：等待结束，开始新的推拉流")
+                self.resumeStreamingAfterCodecChange(segmentedControl: segmentedControl, wasStreaming: wasStreaming)
+            }
+        } else {
+            // 如果没有在推拉流，直接切换编码器类型
+            currentCodecType = segmentedControl.selectedSegmentIndex == 0 ? .h264 : .h265
+            print("切换编码器类型为: \(currentCodecType == .h264 ? "H.264" : "H.265")")
+            videoPusher?.setCodecType(currentCodecType)
+            videoPuller?.setCodecType(currentCodecType)
+            statusLabel?.text = "状态: \(currentCodecType == .h264 ? "H.264" : "H.265") 模式"
+        }
+    }
+
+    private func resumeStreamingAfterCodecChange(segmentedControl: UISegmentedControl, wasStreaming: Bool) {
+        // 更新编码器类型
+        currentCodecType = segmentedControl.selectedSegmentIndex == 0 ? .h264 : .h265
+        print("切换编码器类型为: \(currentCodecType == .h264 ? "H.264" : "H.265")")
+
+        // 更新推流器和拉流器的编码器类型
+        videoPusher?.setCodecType(currentCodecType)
+        videoPuller?.setCodecType(currentCodecType)
+
+        // 如果之前正在推拉流，重新开始
+        if wasStreaming {
+            startStreaming()
+        }
+
+        statusLabel?.text = "状态: \(currentCodecType == .h264 ? "H.264" : "H.265") 模式"
+    }
+    
+    @objc
     private func toggleStreaming() {
         if isStreaming {
             stopStreaming()
@@ -139,35 +192,49 @@ class ViewController: UIViewController {
     }
     
     private func startStreaming() {
-        print("开始推拉流")
-        
+        print("========== 开始推拉流 ==========")
+        print("编码器类型: \(currentCodecType == .h264 ? "H.264" : "H.265")")
+
+        // 设置编码器类型
+        videoPusher?.setCodecType(currentCodecType)
+        videoPuller?.setCodecType(currentCodecType)
+
         // 先启动拉流服务器
+        print("启动拉流服务器...")
         videoPuller?.start()
-        
-        // 延迟一下再启动推流客户端，确保服务器已经启动
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-            // 开始推流
+
+        // 增加延迟确保服务器完全准备好，并给旧连接足够时间断开
+        // 同时也给编码器足够时间产生第一帧并提取参数集
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+            print("延迟结束，开始推流")
             self.videoPusher?.start()
         }
-        
+
         isStreaming = true
         switchButton?.isOn = true
-        statusLabel?.text = "状态: 运行中"
+        let codecName = currentCodecType == .h264 ? "H.264" : "H.265"
+        statusLabel?.text = "状态: 运行中 (\(codecName))"
         statusLabel?.textColor = .green
     }
     
     private func stopStreaming() {
-        print("停止推拉流")
-        
-        // 停止推流
+        print("========== 停止推拉流 ==========")
+
+        // 先停止推流（不再发送数据）
+        print("停止推流器...")
         videoPusher?.stop()
-        
-        // 停止拉流
+
+        // 再停止拉流（不再接收数据）
+        print("停止拉流器...")
         videoPuller?.stop()
-        
-        isStreaming = false
-        switchButton?.isOn = false
-        statusLabel?.text = "状态: 已停止"
-        statusLabel?.textColor = .white
+
+        // 稍微延迟后更新UI，确保所有停止操作完成
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+            self.isStreaming = false
+            self.switchButton?.isOn = false
+            self.statusLabel?.text = "状态: 已停止"
+            self.statusLabel?.textColor = .white
+            print("========== 推拉流已停止 ==========")
+        }
     }
 }

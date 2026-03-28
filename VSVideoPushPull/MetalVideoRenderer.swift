@@ -128,17 +128,17 @@ class MetalVideoRenderer: NSObject, MTKViewDelegate {
     }
     
     private func createPipelineWithInlineShader() {
-        // 内联着色器代码 - 修复90度旋转问题
+        // 内联着色器代码 - 修复视频90度旋转问题
         // 通过调整纹理坐标来纠正视频方向
         let shaderSource = """
         #include <metal_stdlib>
         using namespace metal;
-        
+
         typedef struct {
             float4 position [[position]];
             float2 texCoord;
         } VertexOut;
-        
+
         vertex VertexOut vertexShader(uint vertexID [[vertex_id]],
                                      constant float& videoAspectRatio [[buffer(0)]],
                                      constant float2& viewSize [[buffer(1)]]) {
@@ -149,29 +149,28 @@ class MetalVideoRenderer: NSObject, MTKViewDelegate {
                 float4(-1.0,  1.0, 0.0, 1.0),  // 左上
                 float4( 1.0,  1.0, 0.0, 1.0)   // 右上
             };
-            
-            // 纹理坐标 - 完全反转垂直方向，确保与推流预览一致
-            // 分析：推流预览（上方）显示正常方向，拉流显示（下方）需要保持相同方向
+
+            // 纹理坐标 - 修复90度旋转问题
+            // 原始视频数据有90度旋转，通过纹理坐标映射来校正
             // 顶点顺序：左下(0) → 右下(1) → 左上(2) → 右上(3)
-            // 纹理坐标映射：将纹理的上下方向完全反转
             const float2 texCoords[] = {
-                float2(0.0, 1.0),  // 左下顶点 → 左下纹理（垂直反转）
-                float2(0.0, 0.0),  // 右下顶点 → 右下纹理（垂直反转）
-                float2(1.0, 1.0),  // 左上顶点 → 左上纹理（垂直反转）
-                float2(1.0, 0.0)   // 右上顶点 → 右上纹理（垂直反转）
+                float2(1.0, 0.0),  // 左下顶点 → 右上纹理（逆时针旋转90度）
+                float2(1.0, 1.0),  // 右下顶点 → 右下纹理
+                float2(0.0, 0.0),  // 左上顶点 → 左上纹理
+                float2(0.0, 1.0)   // 右上顶点 → 左下纹理
             };
-            
+
             VertexOut out;
-            
+
             // 计算视图宽高比
             float viewAspectRatio = viewSize.x / viewSize.y;
-            
+
             // 调整顶点位置以保持视频宽高比
             float4 position = positions[vertexID];
-            
+
             // 根据视频和视图宽高比调整顶点位置
             float aspectRatio = videoAspectRatio / viewAspectRatio;
-            
+
             if (aspectRatio > 1.0) {
                 // 视频比视图宽，调整水平范围
                 position.x /= aspectRatio;
@@ -179,19 +178,19 @@ class MetalVideoRenderer: NSObject, MTKViewDelegate {
                 // 视频比视图高，调整垂直范围
                 position.y *= aspectRatio;
             }
-            
+
             out.position = position;
             out.texCoord = texCoords[vertexID];
             return out;
         }
-        
+
         fragment float4 fragmentShader(VertexOut in [[stage_in]],
                                        texture2d<float> texture [[texture(0)]]) {
             constexpr sampler textureSampler(mag_filter::linear, min_filter::linear);
             return texture.sample(textureSampler, in.texCoord);
         }
         """
-        
+
         do {
             let library = try device.makeLibrary(source: shaderSource, options: nil)
             guard let vertexFunction = library.makeFunction(name: "vertexShader"),
@@ -199,12 +198,12 @@ class MetalVideoRenderer: NSObject, MTKViewDelegate {
                 print("无法从内联着色器创建函数")
                 return
             }
-            
+
             let pipelineDescriptor = MTLRenderPipelineDescriptor()
             pipelineDescriptor.vertexFunction = vertexFunction
             pipelineDescriptor.fragmentFunction = fragmentFunction
             pipelineDescriptor.colorAttachments[0].pixelFormat = mtkView.colorPixelFormat
-            
+
             pipelineState = try device.makeRenderPipelineState(descriptor: pipelineDescriptor)
             print("内联着色器管道创建成功")
         } catch {
