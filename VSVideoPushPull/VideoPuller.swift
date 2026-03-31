@@ -282,23 +282,38 @@ class VideoPuller: NSObject {
     func getRenderView() -> MTKView? {
         return metalRenderer?.getMTKView()
     }
-    
+
+    /// 设置画幅比例
+    /// - Parameter aspectRatio: 画幅比例（宽/高），传入 nil 表示使用视频原始比例
+    func setAspectRatio(_ aspectRatio: Float?) {
+        metalRenderer?.setAspectRatio(aspectRatio)
+    }
+
+    /// 获取当前画幅比例
+    /// - Returns: 当前使用的画幅比例
+    func getCurrentAspectRatio() -> Float {
+        return metalRenderer?.getCurrentAspectRatio() ?? 1.0
+    }
+
     func start() {
         setupListener()
         setupDecoder()
     }
     
     private func setupListener() {
+        // 从UserDefaults获取配置的拉流端口
+        let pullerPort = UInt16(UserDefaults.standard.string(forKey: "puller_port_number") ?? "8090") ?? 8090
+        
         // 创建服务器用于拉流
         do {
-            let listener = try NWListener(using: .tcp, on: 8090)
+            let listener = try NWListener(using: .tcp, on: NWEndpoint.Port(rawValue: pullerPort)!)
             self.listener = listener
             
-            listener.stateUpdateHandler = { state in
+            listener.stateUpdateHandler = { (state: NWListener.State) in
                 switch state {
                 case .ready:
                     let ipAddress = self.getIPAddress()
-                    print("服务器启动成功，拉流IP: \(ipAddress), 拉流端口: 8090")
+                    print("服务器启动成功，拉流IP: \(ipAddress), 拉流端口: \(pullerPort)")
                 case .failed(let error):
                     print("服务器启动失败: \(error)")
                     listener.cancel()
@@ -307,7 +322,7 @@ class VideoPuller: NSObject {
                 }
             }
             
-            listener.newConnectionHandler = { [weak self] connection in
+            listener.newConnectionHandler = { [weak self] (connection: NWConnection) in
                 print("新的客户端连接")
                 self?.handleNewConnection(connection)
             }

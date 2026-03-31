@@ -375,8 +375,12 @@ class VideoPusher: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     }
     
     private func setupNetwork() {
-        // 创建客户端用于推流（连接到本地）
-        let connection = NWConnection(to: .hostPort(host: "127.0.0.1", port: 8090), using: .tcp)
+        // 从UserDefaults获取配置的IP和端口
+        let serverIP = UserDefaults.standard.string(forKey: "server_ip_address") ?? "127.0.0.1"
+        let serverPort = UInt16(UserDefaults.standard.string(forKey: "server_port_number") ?? "8090") ?? 8090
+        
+        // 创建客户端用于推流（连接到配置的服务器）
+        let connection = NWConnection(to: .hostPort(host: NWEndpoint.Host(serverIP), port: NWEndpoint.Port(rawValue: serverPort)!), using: .tcp)
         self.connection = connection
         
         connection.stateUpdateHandler = { state in

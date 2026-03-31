@@ -51,7 +51,10 @@ class MetalVideoRenderer: NSObject, MTKViewDelegate {
     
     /// 视频宽高比 - 用于保持视频的正确比例
     private var videoAspectRatio: Float = 1.0
-    
+
+    /// 用户指定的画幅比例（nil 表示使用视频原始比例）
+    private var userAspectRatio: Float? = nil
+
     /// 视频宽高比锁 - 保证线程安全的访问
     private let aspectRatioLock = NSLock()
     
@@ -139,9 +142,7 @@ class MetalVideoRenderer: NSObject, MTKViewDelegate {
             float2 texCoord;
         } VertexOut;
 
-        vertex VertexOut vertexShader(uint vertexID [[vertex_id]],
-                                     constant float& videoAspectRatio [[buffer(0)]],
-                                     constant float2& viewSize [[buffer(1)]]) {
+        vertex VertexOut vertexShader(uint vertexID [[vertex_id]]) {
             // 顶点位置 - 全屏四边形（三角形带）
             const float4 positions[] = {
                 float4(-1.0, -1.0, 0.0, 1.0),  // 左下
@@ -151,8 +152,6 @@ class MetalVideoRenderer: NSObject, MTKViewDelegate {
             };
 
             // 纹理坐标 - 修复90度旋转问题
-            // 原始视频数据有90度旋转，通过纹理坐标映射来校正
-            // 顶点顺序：左下(0) → 右下(1) → 左上(2) → 右上(3)
             const float2 texCoords[] = {
                 float2(1.0, 0.0),  // 左下顶点 → 右上纹理（逆时针旋转90度）
                 float2(1.0, 1.0),  // 右下顶点 → 右下纹理
@@ -161,25 +160,7 @@ class MetalVideoRenderer: NSObject, MTKViewDelegate {
             };
 
             VertexOut out;
-
-            // 计算视图宽高比
-            float viewAspectRatio = viewSize.x / viewSize.y;
-
-            // 调整顶点位置以保持视频宽高比
-            float4 position = positions[vertexID];
-
-            // 根据视频和视图宽高比调整顶点位置
-            float aspectRatio = videoAspectRatio / viewAspectRatio;
-
-            if (aspectRatio > 1.0) {
-                // 视频比视图宽，调整水平范围
-                position.x /= aspectRatio;
-            } else {
-                // 视频比视图高，调整垂直范围
-                position.y *= aspectRatio;
-            }
-
-            out.position = position;
+            out.position = positions[vertexID];
             out.texCoord = texCoords[vertexID];
             return out;
         }
@@ -214,7 +195,69 @@ class MetalVideoRenderer: NSObject, MTKViewDelegate {
     func getMTKView() -> MTKView {
         return mtkView
     }
-    
+
+    /// 设置画幅比例
+    /// - Parameter aspectRatio: 画幅比例（宽/高），传入 nil 表示使用视频原始比例
+    func setAspectRatio(_ aspectRatio: Float?) {
+        aspectRatioLock.lock()
+        userAspectRatio = aspectRatio
+        let targetRatio = aspectRatio ?? videoAspectRatio
+        aspectRatioLock.unlock()
+
+        // 调整 mtkView 的尺寸来实现画幅比例，不使用着色器裁剪
+        updateViewAspectRatio(targetRatio)
+
+        print("画幅比例已设置: \(aspectRatio == nil ? "自动" : String(format: "%.2f", aspectRatio!))")
+    }
+
+    /// 更新视图画幅比例
+    private func updateViewAspectRatio(_ targetRatio: Float) {
+        guard let superview = mtkView.superview else { return }
+
+        let superviewBounds = superview.bounds
+        let superviewWidth = superviewBounds.width
+        let superviewHeight = superviewBounds.height
+
+        var newWidth: CGFloat
+        var newHeight: CGFloat
+        var newOriginX: CGFloat
+        var newOriginY: CGFloat
+
+        // 视频有90度旋转，所以实际显示的比例是反过来的
+        // 视频原始是 1280x720 (16:9)，旋转后是 720x1280 (9:16)
+        let rotatedTargetRatio = 1.0 / targetRatio
+
+        if rotatedTargetRatio >= 1.0 {
+            // 旋转后是横屏：宽度占满，高度按比例调整
+            newWidth = superviewWidth
+            newHeight = superviewWidth / CGFloat(rotatedTargetRatio)
+            newOriginX = 0
+            newOriginY = (superviewHeight - newHeight) / 2  // 垂直居中
+        } else {
+            // 旋转后是竖屏：高度占满，宽度按比例调整
+            newHeight = superviewHeight
+            newWidth = superviewHeight * CGFloat(rotatedTargetRatio)
+            newOriginX = (superviewWidth - newWidth) / 2  // 水平居中
+            newOriginY = 0
+        }
+
+        mtkView.frame = CGRect(x: newOriginX, y: newOriginY, width: newWidth, height: newHeight)
+    }
+
+    /// 获取当前画幅比例
+    /// - Returns: 当前使用的画幅比例
+    func getCurrentAspectRatio() -> Float {
+        aspectRatioLock.lock()
+        let ratio: Float
+        if let userRatio = userAspectRatio {
+            ratio = userRatio
+        } else {
+            ratio = videoAspectRatio
+        }
+        aspectRatioLock.unlock()
+        return ratio
+    }
+
     func render(pixelBuffer: CVPixelBuffer) {
         pixelBufferLock.lock()
         currentPixelBuffer = pixelBuffer
@@ -300,17 +343,7 @@ class MetalVideoRenderer: NSObject, MTKViewDelegate {
         // 设置渲染状态
         renderEncoder.setRenderPipelineState(pipelineState)
         renderEncoder.setFragmentTexture(texture, index: 0)
-        
-        // 传入视频宽高比参数
-        aspectRatioLock.lock()
-        var aspectRatio = videoAspectRatio
-        aspectRatioLock.unlock()
-        renderEncoder.setVertexBytes(&aspectRatio, length: MemoryLayout<Float>.size, index: 0)
-        
-        // 传入视图尺寸参数
-        var viewSize = simd_float2(Float(view.drawableSize.width), Float(view.drawableSize.height))
-        renderEncoder.setVertexBytes(&viewSize, length: MemoryLayout<simd_float2>.size, index: 1)
-        
+
         // 绘制全屏四边形（使用顶点着色器中的硬编码顶点）
         renderEncoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         
